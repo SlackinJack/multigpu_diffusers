@@ -1,13 +1,13 @@
 ﻿import argparse
+import datetime
 import logging
 import os
 import signal
 import time
-from datetime import timedelta
-
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from flask import Flask, jsonify, request, cli
 from AsyncDiff.asyncdiff.async_flux1 import AsyncDiff as AsyncDiffFlux1
 from AsyncDiff.asyncdiff.async_flux2 import AsyncDiff as AsyncDiffFlux2
 from AsyncDiff.asyncdiff.async_krea2 import AsyncDiff as AsyncDiffKrea2
@@ -16,38 +16,40 @@ from AsyncDiff.asyncdiff.async_sd import AsyncDiff as AsyncDiffStableDiffusion
 from AsyncDiff.asyncdiff.async_sd3 import AsyncDiff as AsyncDiffStableDiffusion3
 from AsyncDiff.asyncdiff.async_wan import AsyncDiff as AsyncDiffWan
 from AsyncDiff.asyncdiff.async_zimage import AsyncDiff as AsyncDiffZImage
-from flask import Flask, jsonify, request, cli
 from modules.host_common import (
+    CommonHost,
     GENERIC_HOST_ARGS,
     GENERIC_HOST_ARGS_TOGGLES,
-    CommonHost,
 )
 from modules.utils import clean, pickle_and_encode_b64
 
-logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
-logging.getLogger("flask").setLevel(logging.CRITICAL)
-logging.getLogger("werkzeug").disabled = True
-logging.getLogger("flask").disabled = True
-cli.show_server_banner = lambda *_: None
+
 app = Flask(__name__)
 base = None
 asyncdiff = None
 backend_config = None
+enable_cache_dit_runonce = False
 
 
-def __initialize_distributed_environment():
+def initialize_distributed_environment():
     global base
+    logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
+    logging.getLogger("flask").setLevel(logging.CRITICAL)
+    logging.getLogger("werkzeug").disabled = True
+    logging.getLogger("flask").disabled = True
+    cli.show_server_banner = lambda *_: None
+
     base = CommonHost()
     mp.set_start_method("spawn", force=True)
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     torch.cuda.set_device(local_rank)
-    dist.init_process_group("nccl", device_id=local_rank, timeout=timedelta(days=1))
+    dist.init_process_group("nccl", device_id=local_rank, timeout=datetime.timedelta(days=1))
     base.local_rank = local_rank
     base.set_logger()
     base.initialized = True
 
 
-def __run_host():
+def run_host():
     parser = argparse.ArgumentParser()
     for k, v in GENERIC_HOST_ARGS.items():
         parser.add_argument(f"--{k}", type=v, default=None)
@@ -64,18 +66,26 @@ def __run_host():
             base.log(0, "⏳ Waiting for tasks", rank_0_only=False)
             params = [{"stop": True}]
             dist.broadcast_object_list(params, src=0)
-            if params[0].get("stop") is not None:
+            data = params[0]
+            if data.get("stop") is not None:
                 base.log(0, "🛑 Received exit signal - shutting down", rank_0_only=False)
-                __close_host()
+                close_host()
                 return
-            elif params[0].get("sleep") is not None and params[0].get("time") is not None:
-                t = params[0].get("time")
+            elif data.get("sleep") is not None and data.get("time") is not None:
+                t = data.get("time")
                 base.log(0, f"💤 Received sleep signal - pausing for {t} seconds", rank_0_only=False)
                 time.sleep(int(t))
                 base.log(0, "⏰ Sleep finished", rank_0_only=False)
             else:
                 base.log(0, "📋 Received task", rank_0_only=False)
-                __handle_request_parallel(*params)
+                if data.get("checkpoint") is not None:
+                    apply_pipeline_parallel(data)
+                elif data.get("seed") is not None:
+                    generate_image_parallel(data)
+                elif data.get("offload") is not None:
+                    offload_modules_parallel()
+                else:
+                    raise Exception("Unknown data type")
     return
 
 
@@ -92,24 +102,24 @@ def handle_path(path):
 
         # generation
         case "apply":
-            return __apply_pipeline(request.json)
+            return apply_pipeline(request.json)
         case "generate":
-            return __generate_image(request.json)
+            return generate_image(request.json)
         case "offload":
-            return __offload_modules()
+            return offload_modules()
         case "sleep":
-            return __handle_sleep(request.json)
+            return handle_sleep(request.json)
         case "close":
             base.log(0, "🛑 Received exit signal - shutting down", rank_0_only=False)
             dist.broadcast_object_list([{"stop": True}], src=0)
-            __close_host()
+            close_host()
             # raise HostShutdown
             return "", 200
         case _:
             return "", 404
 
 
-def __close_host():
+def close_host():
     global asyncdiff, backend_config, dist
     asyncdiff = backend_config = None
     base.close_pipeline()
@@ -119,120 +129,35 @@ def __close_host():
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-def __handle_request_parallel(data):
-    if data.get("checkpoint") is not None:
-        __apply_pipeline_parallel(data)
-    elif data.get("seed") is not None:
-        __generate_image_parallel(data)
-    elif data.get("offload") is not None:
-        __offload_modules_parallel()
-    else:
-        assert False, "Unknown data type"
-
-
-def __apply_pipeline(data):
+def apply_pipeline(data):
     dist.broadcast_object_list([data], src=0)
-    response = __apply_pipeline_parallel(data)
+    response = apply_pipeline_parallel(data)
     return response
 
 
-def __generate_image(data):
+def generate_image(data):
     dist.broadcast_object_list([data], src=0)
-    response = __generate_image_parallel(data)
+    response = generate_image_parallel(data)
     return jsonify(response)
 
 
-def __handle_sleep(data):
+def handle_sleep(data):
     dist.broadcast_object_list([data], src=0)
     return "", 200
 
 
-def __offload_modules():
+def offload_modules():
     dist.broadcast_object_list([{"offload": True}], src=0)
-    return __offload_modules_parallel()
+    return offload_modules_parallel()
 
 
-def __offload_modules_parallel():
-    return __move_pipe("cpu")
-
-
-def __move_pipe_module(module, dev):
-    try:
-        mod = vars(base.pipe)[module]
-        c_device = torch.device(mod.device)
-        t_device = torch.device(dev)
-        if c_device != t_device:
-            vars(base.pipe)[module] = mod.to(t_device)
-            if "cpu" in str(dev):
-                vars(base.pipe)[module] = mod.cpu()
-            elif "cuda" in str(dev):
-                torch.cuda.set_device(t_device)
-                torch.cuda.synchronize()
-            return 0
-        else:
-            return -1
-    except Exception:
-        return 1
-
-
-def __move_pipe(device):
-
-    if len(base.offloaded_modules) > 0:
-        return "ℹ️ Group offloading active - not offloading", 500
-
-    if base.pipeline_name in ["QwenImage21Pipeline"]:
-        return "ℹ️ Pipeline does not need to be moved", 200
-
-    flag_vae_sliced = False
-    if base.applied.get("enable_vae_slicing") is not None and base.applied.get("enable_vae_slicing") is True:
-        flag_vae_sliced = True
-        base.pipe.disable_vae_slicing()
-
-    flag_vae_tiled = False
-    if base.applied.get("enable_vae_tiling") is not None and base.applied.get("enable_vae_tiling") is True:
-        flag_vae_tiled = True
-        base.pipe.disable_vae_tiling()
-
-    flag_attention_sliced = False
-    if base.applied.get("enable_attention_slicing") is not None and base.applied.get("enable_attention_slicing") is True:
-        flag_attention_sliced = True
-        base.pipe.disable_attention_slicing()
-
-    moved = []
-    not_moved = []
-    alr_moved = []
-    for k, v in base.pipe.components.items():
-        if v is not None:
-            has_moved = __move_pipe_module(k, device)
-            match has_moved:
-                case 0:
-                    moved.append(k)
-                case 1:
-                    not_moved.append(k)
-                case -1:
-                    alr_moved.append(k)
-    base.pipe = base.pipe.to(torch.device(device))
-
-    if flag_vae_sliced:
-        base.pipe.enable_vae_slicing()
-    if flag_vae_tiled:
-        base.pipe.enable_vae_tiling()
-    if flag_attention_sliced:
-        base.pipe.enable_attention_slicing()
-
-    clean()
+def offload_modules_parallel():
+    result = base.move_pipe_components_to_device("cpu")
     dist.barrier()
-    if ":" in device:
-        device = device.split(":")[0]
-    msg = f"""➡️ Moved pipeline components:
-        Moved to {device}: {moved!s}
-        Not moved to {device}: {not_moved!s}
-        Already on {device}: {alr_moved!s}"""
-    base.log(2, msg)
-    return msg, 200
+    return result
 
 
-def __apply_pipeline_parallel(data):
+def apply_pipeline_parallel(data):
     global asyncdiff, backend_config
     # Params:
     # model_n
@@ -284,11 +209,12 @@ def __apply_pipeline_parallel(data):
         return result
 
 
-def __generate_image_parallel(data):
+def generate_image_parallel(data):
     data = base.prepare_inputs(data)
 
     with torch.inference_mode():
-        __move_pipe(f"cuda:{base.local_rank}")
+        base.move_pipe_components_to_device(f"cuda:{base.local_rank}")
+        dist.barrier()
         torch.cuda.reset_peak_memory_stats()
         warmup_steps = backend_config.get("synced_steps")
         # asyncdiff.reset_state(warm_up=warmup_steps)
@@ -349,5 +275,5 @@ def __generate_image_parallel(data):
 
 
 if __name__ == "__main__":
-    __initialize_distributed_environment()
-    __run_host()
+    initialize_distributed_environment()
+    run_host()

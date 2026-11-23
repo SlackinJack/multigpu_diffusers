@@ -21,9 +21,10 @@ from modules.utils import (
     override_function,
     get_function_from_class,
     check_function_kwargs,
-    get_torch_type,
+    get_dtype,
     clean,
     add_alpha_to_latent,
+    # remove_alpha_from_latent,
     decode_b64_and_unpickle,
     format_dict,
     json_path_to_dict,
@@ -32,6 +33,8 @@ from modules.utils import (
 import copy
 import json
 import logging
+
+# import PIL
 import safetensors
 import time
 import torch
@@ -108,7 +111,7 @@ def get_quant_mapping(target, quantize_to, as_dict=False):
                         "bnb_4bit_compute_dtype",
                         "bnb_4bit_quant_storage",
                     ]:
-                        v = get_torch_type(v)
+                        v = get_dtype(v)
                     c[k] = v
             else:
                 return out
@@ -477,7 +480,7 @@ class CommonHost:
 
                 # update globals
                 self.vae_dtype = torch.float16 if data["vae_fp16"] is True else None
-                self.torch_dtype = get_torch_type(data["torch_dtype"])
+                self.torch_dtype = get_dtype(data["torch_dtype"])
 
                 kwargs = {}
                 kwargs["torch_dtype"] = self.torch_dtype
@@ -495,6 +498,7 @@ class CommonHost:
                     self.device_map_modules.append("pipeline")
 
                 has_transformer_set = False
+                has_ipadapter = False
                 if data.get("models") is not None:
                     for k, v in data["models"].items():
                         if k in TRANSFORMER_MODULE_NAMES:
@@ -514,6 +518,8 @@ class CommonHost:
                             else:
                                 if k in ENCODER_MODULE_NAMES:
                                     kwargs[k] = self.load_encoder(v)
+                                elif k == "ipadapter":
+                                    has_ipadapter = True
                                 else:
                                     kwargs[k] = self.load_model(v, is_vae=k in VAE_MODULE_NAMES)
 
@@ -540,13 +546,39 @@ class CommonHost:
                     target = self.pipe.transformer if self.is_transformer_model_type is True else self.pipe.unet
                     target.set_attention_backend(data["attn_backend"]["backend"])
                     self.log(0, f"ℹ️ Set attention backend to {data['attn_backend']['backend']}")
-                clean()
                 self.log(0, "✅ Pipeline initialized", rank_0_only=False)
                 # for debugging
                 if self.local_rank == 0:
                     # self.log(0, "\n\n\n" + str(self.pipe.transformer) + "\n\n\n")
                     # raise ValueError
                     pass
+                clean()
+                self.progress = 40
+
+                # TODO: ideally support multiple IPAdapters later.
+                if has_ipadapter is True:
+                    if hasattr(self.pipe, "load_ip_adapter"):
+                        ipadapter_folder = data["models"]["ipadapter"]["ipadapter_path"]
+                        self.log(0, f"ℹ️ Loading IPAdapter {ipadapter_folder}")
+                        split = ipadapter_folder.split("/")
+                        weight_name = split[-1]
+                        subfolder = split[-2]
+                        ipadapter_folder_root = ipadapter_folder.replace(f"/{subfolder}/{weight_name}", "")
+                        # NOTE: always use the SD1.5 image_encoder, apparently its the same
+                        # https://github.com/huggingface/diffusers/discussions/9623
+                        # image_encoder_folder = ipadapter_folder.replace(f"/{weight_name}", "/image_encoder")
+                        image_encoder_folder = ipadapter_folder.replace(f"/{subfolder}/{weight_name}", "/models/image_encoder")
+                        self.pipe.load_ip_adapter(
+                            ipadapter_folder_root,
+                            subfolder=subfolder,
+                            weight_name=weight_name,
+                            image_encoder_folder=image_encoder_folder,
+                            torch_dtype=self.torch_dtype,
+                            use_safetensors=False,  # NOTE: safetensors off
+                            local_files_only=True,
+                            low_cpu_mem_usage=True,
+                        )
+                clean()
                 self.progress = 50
 
                 # set memory saving
@@ -558,6 +590,7 @@ class CommonHost:
                     self.pipe.enable_attention_slicing()
                 if data["xformers_efficient"] is True:
                     self.pipe.enable_xformers_memory_efficient_attention()  # NOTE: can cause tensor size mismatches
+                clean()
                 self.progress = 60
 
                 # group offloading
@@ -756,6 +789,7 @@ class CommonHost:
                 self.log(0, "✅ Model initialization completed", rank_0_only=False)
                 self.print_mem_usage()
                 self.applied = data
+                clean()
                 self.progress = 100
                 self.initialized = True
                 return "", 200
@@ -816,6 +850,10 @@ class CommonHost:
         # ignore class_override when subfolder is specified
         if model_dict.get("class_override") is not None and subfolder is None:
             model_class = getattr(diffusers, model_dict["class_override"])
+            if model_class is None:
+                model_class = getattr(transformers, model_dict["class_override"])
+                if model_class is None:
+                    raise NotImplementedError
         else:
             try:
                 arches = config_json.get("architectures")
@@ -893,6 +931,10 @@ class CommonHost:
         # ignore class_override when subfolder is specified
         if model_dict.get("class_override") is not None and subfolder is None:
             model_class = getattr(transformers, model_dict["class_override"])
+            if model_class is None:
+                model_class = getattr(diffusers, model_dict["class_override"])
+                if model_class is None:
+                    raise NotImplementedError
         else:
             try:
                 arches = config_json.get("architectures")
@@ -941,10 +983,11 @@ class CommonHost:
         data is kwargs for the pipeline.
 
         valid custom arguments (not directly passed to pipeline):
-            - start_step    (Int for when to start inference)
-            - end_step      (Int for when to stop inference)
-            - scheduler     (Custom dict for setting the scheduler)
-            - compel        (True or False)
+            - start_step        (Int for when to start inference)
+            - end_step          (Int for when to stop inference)
+            - scheduler         (Custom dict for setting the scheduler)
+            - compel            (True or False)
+            - ip_adapter_scale   (Float for IPAdapter scale)
         """
         self.print_params(data)
 
@@ -956,14 +999,18 @@ class CommonHost:
         assert data.get("negative_prompt") is None or data.get("negative_prompt_embeds") is None, (
             "Provide only one negative input"
         )
-        if self.applied.get("control_net") is not None:
+        if self.applied.get("models") is not None and self.applied["models"].get("controlnet") is not None:
             assert data.get("control_image") is not None, "No ControlNet image provided for a ControlNet-loaded pipeline"
+        if self.applied.get("models") is not None and self.applied["models"].get("ipadapter") is not None:
+            assert data.get("ip_adapter_image") is not None, "No IPAdapter image provided for a IPAdapter-loaded pipeline"
 
         # decodes
         if data.get("image") is not None:
             data["image"] = decode_b64_and_unpickle(data["image"])
         if data.get("control_image") is not None:
             data["control_image"] = decode_b64_and_unpickle(data["control_image"])
+        if data.get("ip_adapter_image") is not None:
+            data["ip_adapter_image"] = decode_b64_and_unpickle(data["ip_adapter_image"])
         if data.get("latents") is not None:
             data["latents"] = decode_b64_and_unpickle(data["latents"])
         if data.get("prompt_embeds") is not None:
@@ -987,9 +1034,23 @@ class CommonHost:
 
         # load images
         if data.get("image") is not None:
-            data["image"] = load_image(data["image"])
-        if data.get("control_image") is not None and self.applied.get("control_net") is not None:
-            data["control_image"] = load_image(data["control_image"])
+            if isinstance(data["image"], list):
+                pil_images = [load_image(img) for img in data["image"]]
+                data["image"] = pil_images
+            else:
+                data["image"] = load_image(data["image"])
+        if (
+            data.get("control_image") is not None
+            and self.applied.get("models") is not None
+            and self.applied["models"].get("controlnet") is not None
+        ):
+            data["control_image"] = load_image(data.pop("control_image"))
+        if (
+            data.get("ip_adapter_image") is not None
+            and self.applied.get("models") is not None
+            and self.applied["models"].get("ipadapter") is not None
+        ):
+            data["ip_adapter_image"] = load_image(data.pop("ip_adapter_image"))
 
         # check all data to see if there are still any pickled & encoded values
         for k, v in data.items():
@@ -1037,6 +1098,29 @@ class CommonHost:
     def setup_inference(self, data, callbacks={}):
         self.progress = 0
 
+        # ignore non-standard kwargs
+        non_standard_kwargs = [
+            "start_step",
+            "end_step",
+            "scheduler",
+            "compel",
+            "ip_adapter_scale",
+        ]
+
+        # set ipadapter scale
+        # TODO: maybe support multiple ipadapter scales
+        if data.get("ip_adapter_scale") is not None:
+            # self.pipe.set_ip_adapter_scale([0.0, 0.1])
+            self.pipe.set_ip_adapter_scale(data["ip_adapter_scale"])
+        elif self.applied.get("models") is not None and self.applied["models"].get("ipadapter") is not None:
+            self.pipe.set_ip_adapter_scale(1.0)
+
+        # set controlnet scale
+        if data.get("controlnet_conditioning_scale") is not None:
+            pass
+        elif self.applied.get("models") is not None and self.applied["models"].get("controlnet") is not None:
+            data["controlnet_conditioning_scale"] = 1.0
+
         # set scheduler
         custom_timesteps, custom_sigmas = None, None
         if data.get("scheduler") is not None:
@@ -1080,28 +1164,9 @@ class CommonHost:
             override_function(self.pipe.__class__, "retrieve_timesteps", new_retrieve_timesteps)
             self.log(1, "ℹ️ Patched flowmatch scheduler")
 
-        # NOTE: no more scheduler after this line
-        if data.get("scheduler") is not None:
-            del data["scheduler"]
-
         # process input latents
         if data.get("latents") is not None:
             data["latents"] = self.process_input_latent(data["latents"])
-            n_dim = int(data["latents"].shape[0])
-            if data.get("num_images_per_prompt") is not None or data.get("num_videos_per_prompt") is not None:
-                batch = data.get("num_images_per_prompt") or data.get("num_videos_per_prompt")
-                if batch != n_dim:
-                    self.log(0, "ℹ️ Ignoring wrong batch size - using batch size from latents")
-                    if data.get("num_images_per_prompt") is not None:
-                        data["num_images_per_prompt"] = n_dim
-                    else:
-                        data["num_videos_per_prompt"] = n_dim
-            else:
-                if self.is_image_model:
-                    data["num_images_per_prompt"] = n_dim
-                else:
-                    data["num_videos_per_prompt"] = n_dim
-                self.log(0, f"ℹ️ Assuming a batch size of {n_dim} from latents")
 
         # set up progress bar
         def set_step_progress(pipe, index, timestep, callback_kwargs):
@@ -1136,12 +1201,10 @@ class CommonHost:
                 end = data["end_step"]
 
             # end_step
-            # if data.get("end_step", None) is not None and the_index + 1 > data["end_step"]:
             if the_index + 1 > end:
                 self.log(0, "ℹ️ End step reached - stopping generation", rank_0_only=False)
                 self.pipe._interrupt = True
 
-            # self.progress = int((the_index + 1 + data.get("start_step", 0)) / min(data["num_inference_steps"], data["end_step"] if data["end_step"] is not None else 2 ** 32 - 1) * 100)
             self.progress = int((the_index + 1 + data.get("start_step", 0)) / end * 100)
             if self.progress == 100 or self.pipe._interrupt is True:
                 self.print_timesteps(self.pipe.scheduler.timesteps)
@@ -1185,9 +1248,6 @@ class CommonHost:
                 if pad_neg > 0:
                     data["negative_prompt_embeds"] = F.pad(data["negative_prompt_embeds"], (0, 0, 0, pad_neg))
 
-        # delete non-standard kwargs
-        non_standard_kwargs = ["start_step", "end_step"]
-
         # set pipe arguments
         kwargs = {}
         kwargs["generator"] = torch.Generator(device="cpu").manual_seed(data.pop("seed"))
@@ -1208,6 +1268,94 @@ class CommonHost:
                 kwargs[k] = v
         return kwargs
 
+    def move_pipe_components_to_device(self, device):
+        def __move_pipe_module(module, dev):
+            try:
+                mod = vars(self.pipe)[module]
+                c_device = torch.device(mod.device)
+                t_device = torch.device(dev)
+                if c_device != t_device:
+                    vars(self.pipe)[module] = mod.to(t_device)
+                    if "cpu" in str(dev):
+                        vars(self.pipe)[module] = mod.cpu()
+                    elif "cuda" in str(dev):
+                        torch.cuda.set_device(t_device)
+                        torch.cuda.synchronize()
+                    return 0
+                else:
+                    return -1
+            except Exception:
+                return 1
+
+        # TODO: move whatever isnt offloaded
+        if len(self.offloaded_modules) > 0:
+            return "❌ Group offloading active - cannot offload", 500
+
+        # TODO: move whatever isnt mapped
+        if len(self.device_map_modules) > 0:
+            return "❌ Device map active - cannot offload", 500
+
+        if self.pipeline_name in ["QwenImage21Pipeline"]:
+            return "❌ Pipeline does not need to be moved", 200
+
+        ignore_vae = False
+
+        flag_vae_sliced = False
+        if self.applied.get("enable_vae_slicing") is not None and self.applied.get("enable_vae_slicing") is True:
+            if hasattr(self.pipe, "disable_vae_slicing"):
+                flag_vae_sliced = True
+                self.pipe.disable_vae_slicing()
+            else:
+                ignore_vae = True
+
+        flag_vae_tiled = False
+        if self.applied.get("enable_vae_tiling") is not None and self.applied.get("enable_vae_tiling") is True:
+            if hasattr(self.pipe, "disable_vae_tiling"):
+                flag_vae_tiled = True
+                self.pipe.disable_vae_tiling()
+            else:
+                ignore_vae = True
+
+        flag_attention_sliced = False
+        if self.applied.get("enable_attention_slicing") is not None and self.applied.get("enable_attention_slicing") is True:
+            flag_attention_sliced = True
+            self.pipe.disable_attention_slicing()
+
+        moved = []
+        not_moved = []
+        alr_moved = []
+        for k, v in self.pipe.components.items():
+            if k == "vae" and ignore_vae is True:
+                continue
+            elif v is not None:
+                has_moved = __move_pipe_module(k, device)
+                match has_moved:
+                    case 0:
+                        moved.append(k)
+                    case 1:
+                        not_moved.append(k)
+                    case -1:
+                        alr_moved.append(k)
+        self.pipe = self.pipe.to(torch.device(device))
+
+        if flag_vae_sliced:
+            self.pipe.enable_vae_slicing()
+        if flag_vae_tiled:
+            self.pipe.enable_vae_tiling()
+        if flag_attention_sliced:
+            self.pipe.enable_attention_slicing()
+
+        clean()
+
+        if ":" in device:
+            device = device.split(":")[0]
+        msg = f"""➡️ Moved pipeline components:
+            Moved to {device}: {moved!s}
+            Not moved to {device}: {not_moved!s}
+            Already on {device}: {alr_moved!s}"""
+        self.log(2, msg)
+        return msg, 200
+
     def process_input_latent(self, latents):
         # NOTE: this matters because it sometimes becomes NaN if you just move it to the target device
         latents = latents.to(dtype=self.torch_dtype, device=torch.device("cpu"))
@@ -1216,6 +1364,8 @@ class CommonHost:
         else:
             latents = latents.to(self.pipe.unet.device)
         latents = add_alpha_to_latent(latents)
+        # latents = remove_alpha_from_latent(latents)
+        # latents = latents.permute(0, 2, 3, 1)  # NCHW -> NHWC
         return latents
 
     def process_latent_for_output(self, latents, is_latent_output):

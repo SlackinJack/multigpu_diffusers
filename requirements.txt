@@ -3,7 +3,6 @@ cache-dit>=1.3.5
 compel>=2.4.0
 DeepCache>=0.1.1
 deepspeed
-Flask>=3.1.3
 gguf
 numpy>=2.4.4
 optimum-quanto>=0.2.7
@@ -26,6 +25,9 @@ torch==2.10.0
 torchaudio==2.10.0
 torchvision==0.25.0
 transformers==5.20.2
+# locked for logging reasons - 3.x has logging bugs for now
+Flask==2.3.3
+# uncomment if you want/need
 # flash-attn==2.7.3
 # sageattention==1.0.6
 

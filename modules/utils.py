@@ -24,9 +24,7 @@ def clean_override_function(klass, target_func_name):
     return
 
 
-def override_function(
-    klass, target_func_name, func, clean_old_func=True, old_func_new_name=None
-):
+def override_function(klass, target_func_name, func, clean_old_func=True, old_func_new_name=None):
     module = inspect.getmodule(klass)
     if clean_old_func is True:
         clean_override_function(module, target_func_name)
@@ -48,7 +46,7 @@ def check_function_kwargs(func, kwarg):
     return kwarg in set(inspect.signature(func).parameters.keys())
 
 
-def get_torch_type(t):
+def get_dtype(t):
     match t:
         case "bf16":
             return torch.bfloat16
@@ -95,11 +93,7 @@ def normalize_latent(x, max_val=3.0):
     max_val = torch.tensor(max_val)
     x = x.detach().clone()
     for i in range(x.shape[0]):
-        x[[i], :] = (
-            torch.sqrt(max_val**2 - 1)
-            * x[[i], :]
-            / torch.sqrt(torch.add(x[[i], :] ** 2, max_val**2 - 1))
-        )
+        x[[i], :] = torch.sqrt(max_val**2 - 1) * x[[i], :] / torch.sqrt(torch.add(x[[i], :] ** 2, max_val**2 - 1))
         for chl in range(4):
             if x[i, chl, :, :].std() > 1.0:
                 x[i, chl, :, :] /= x[i, chl, :, :].std()
@@ -162,16 +156,27 @@ def convert_image_to_hwc_tensor(image):
 def convert_tensor_to_b64(tensor):
     if tensor is None:
         return None
-    im = tensor.permute(2, 0, 1)  # HWC -> CHW
-    im = ToPILImage()(im)
-    b64_image = pickle_and_encode_b64(im)
-    return b64_image
+    if tensor.dim() == 3:
+        im = tensor.permute(2, 0, 1)  # HWC -> CHW
+        im = ToPILImage()(im)
+        b64_image = pickle_and_encode_b64(im)
+        return b64_image
+    elif tensor.dim() == 4:
+        im = tensor.permute(0, 3, 1, 2)  # NHWC -> NCHW
+        l_im = list(im.unbind(0))
+        out = []
+        for img in l_im:
+            out.append(ToPILImage()(img))
+        b64_images = pickle_and_encode_b64(out)
+        return b64_images
 
 
 def format_json(str_or_dict_in, indent=4, indent_all=False, max_length=128, max_dict_items=16):
     if isinstance(str_or_dict_in, dict):
+
         def to_json(obj):
             return {type(obj).__name__: vars(obj)}
+
         str_or_dict_in = json.dumps(str_or_dict_in, default=to_json)
     d = json.loads(str_or_dict_in)
 
@@ -182,7 +187,7 @@ def format_json(str_or_dict_in, indent=4, indent_all=False, max_length=128, max_
                 if len(v.keys()) > max_dict_items:
                     out[k] = "<truncated dict>"
                 else:
-                    out[k] = check_and_rewrite(v, max_len-8)
+                    out[k] = check_and_rewrite(v, max_len - 8)
             else:
                 sv = str(v)
                 if v is None or len(sv) == 0 or v == "null":
@@ -222,14 +227,13 @@ def format_dict(dict_in, indent=4, indent_all=False, max_length=128, max_dict_it
                         v,
                         indent=indent,
                         indent_all=indent_all,
-                        max_length=max_length-8,
+                        max_length=max_length - 8,
                         max_dict_items=max_dict_items,
                     )
-                    if sv == "null":
-                        continue
                     formatted += f"\n{leading}{k}: {sv}"
                 except Exception:
-                    formatted += f"\n{leading}{k}: <truncated dict>"
+                    # formatted += f"\n{leading}{k}: <truncated dict>"
+                    formatted += f"\n{leading}{k}: {sv}"
             else:
                 if len(sv) < max_length:
                     formatted += f"\n{leading}{k}: {sv}"

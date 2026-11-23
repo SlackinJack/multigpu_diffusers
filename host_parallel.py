@@ -1,5 +1,6 @@
 ﻿import argparse
 import cache_dit
+import datetime
 import diffusers
 import logging
 import os
@@ -9,11 +10,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from DeepCache import DeepCacheSDHelper
-from datetime import timedelta
 from flask import Flask, request, jsonify, cli
 from torch.distributed.device_mesh import init_device_mesh
-
-
 import modules.host_common as Common
 from modules.custom_plans import get_custom_tp_plans
 from modules.host_common import (
@@ -26,30 +24,32 @@ from modules.host_common import (
 from modules.utils import clean, pickle_and_encode_b64
 
 
-logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
-logging.getLogger("flask").setLevel(logging.CRITICAL)
-logging.getLogger("werkzeug").disabled = True
-logging.getLogger("flask").disabled = True
-cli.show_server_banner = lambda *_: None
 app = Flask(__name__)
 base = None
 backend_config = None
+enable_cache_dit_runonce = False
 
 
-def __initialize_distributed_environment():
+def initialize_distributed_environment():
     global base
+    logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
+    logging.getLogger("flask").setLevel(logging.CRITICAL)
+    logging.getLogger("werkzeug").disabled = True
+    logging.getLogger("flask").disabled = True
+    cli.show_server_banner = lambda *_: None
+
     base = CommonHost()
     mp.set_start_method("spawn", force=True)
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     torch.cuda.set_device(local_rank)
-    dist.init_process_group("nccl", device_id=local_rank, timeout=timedelta(days=1))
+    dist.init_process_group("nccl", device_id=local_rank, timeout=datetime.timedelta(days=1))
     base.local_rank = local_rank
     base.set_logger()
     base.initialized = True
     return
 
 
-def __run_host():
+def run_host():
     parser = argparse.ArgumentParser()
     for k, v in GENERIC_HOST_ARGS.items():
         parser.add_argument(f"--{k}", type=v, default=None)
@@ -66,18 +66,24 @@ def __run_host():
             base.log(0, "⏳ Waiting for tasks", rank_0_only=False)
             params = [{"stop": True}]
             dist.broadcast_object_list(params, src=0)
-            if params[0].get("stop") is not None:
+            data = params[0]
+            if data.get("stop") is not None:
                 base.log(0, "🛑 Received exit signal - shutting down", rank_0_only=False)
-                __close_host()
+                close_host()
                 return
-            elif params[0].get("sleep") is not None and params[0].get("time") is not None:
-                t = params[0].get("time")
+            elif data.get("sleep") is not None and data.get("time") is not None:
+                t = data.get("time")
                 base.log(0, f"💤 Received sleep signal - pausing for {t} seconds", rank_0_only=False)
                 time.sleep(int(t))
                 base.log(0, "⏰ Sleep finished", rank_0_only=False)
             else:
                 base.log(0, "📋 Received task", rank_0_only=False)
-                __handle_request_parallel(*params)
+                if data.get("checkpoint") is not None:
+                    apply_pipeline_parallel(data)
+                elif data.get("seed") is not None:
+                    generate_image_parallel(data)
+                else:
+                    raise Exception("Unknown data type")
     return
 
 
@@ -94,24 +100,24 @@ def handle_path(path):
 
         # generation
         case "apply":
-            return __apply_pipeline(request.json)
+            return apply_pipeline(request.json)
         case "generate":
-            return __generate_image(request.json)
+            return generate_image(request.json)
         case "offload":
             return "Operation not supported by this host", 500
         case "sleep":
-            return __handle_sleep(request.json)
+            return handle_sleep(request.json)
         case "close":
             base.log(0, "🛑 Received exit signal - shutting down", rank_0_only=False)
             dist.broadcast_object_list([{"stop": True}], src=0)
-            __close_host()
+            close_host()
             # raise HostShutdown
             return "", 200
         case _:
             return "", 404
 
 
-def __close_host():
+def close_host():
     global backend_config, dist
     backend_config = None
     base.close_pipeline()
@@ -122,33 +128,24 @@ def __close_host():
     return
 
 
-def __handle_request_parallel(data):
-    if data.get("checkpoint") is not None:
-        __apply_pipeline_parallel(data)
-    elif data.get("seed") is not None:
-        __generate_image_parallel(data)
-    else:
-        assert False, "Unknown data type"
-
-
-def __apply_pipeline(data):
+def apply_pipeline(data):
     dist.broadcast_object_list([data], src=0)
-    response = __apply_pipeline_parallel(data)
+    response = apply_pipeline_parallel(data)
     return response
 
 
-def __generate_image(data):
+def generate_image(data):
     dist.broadcast_object_list([data], src=0)
-    response = __generate_image_parallel(data)
+    response = generate_image_parallel(data)
     return jsonify(response)
 
 
-def __handle_sleep(data):
+def handle_sleep(data):
     dist.broadcast_object_list([data], src=0)
     return "", 200
 
 
-def __apply_pipeline_parallel(data):
+def apply_pipeline_parallel(data):
     global backend_config, enable_cache_dit_runonce
     # Params:
     # deep_cache
@@ -279,7 +276,7 @@ def __apply_pipeline_parallel(data):
         return result
 
 
-def __generate_image_parallel(data):
+def generate_image_parallel(data):
     global enable_cache_dit_runonce
 
     if base.local_rank < dist.get_world_size():
@@ -368,5 +365,5 @@ def __generate_image_parallel(data):
 
 
 if __name__ == "__main__":
-    __initialize_distributed_environment()
-    __run_host()
+    initialize_distributed_environment()
+    run_host()
