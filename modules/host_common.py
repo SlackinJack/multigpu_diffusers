@@ -24,10 +24,11 @@ from modules.utils import (
     get_dtype,
     clean,
     add_alpha_to_latent,
-    # remove_alpha_from_latent,
     decode_b64_and_unpickle,
     format_dict,
     json_path_to_dict,
+    write_lock_file,
+    check_lock_file,
 )
 
 import copy
@@ -132,20 +133,15 @@ def get_quant_mapping(target, quantize_to, as_dict=False):
 
         case "sdnq":
             # https://github.com/vladmandic/sdnext/wiki/SDNQ-Quantization
-            kwargs = {}
-            for k, v in quantize_config.items():
-                kwargs[k] = v
             if as_dict:
-                config = [{"sdnq": kwargs}] * 2
+                config = [{"sdnq": quantize_config}] * 2
             else:
-                config = [SDNQConfig(**kwargs)] * 2
+                config = [SDNQConfig(**quantize_config)] * 2
 
         case "modelopt":
             # only for Diffusers, Transformers doesnt exist yet
             # TODO: fix
-            kwargs = {}
-            for k, v in quantize_config.items():
-                kwargs[k] = v
+            kwargs = dict(quantize_config)
             kwargs["modelopt_config"] = {
                 "quant_cfg": {
                     "*weight_quantizer": {"fake_quant": False},
@@ -249,6 +245,15 @@ def get_is_pipeline_transformer_type(data):
     return "transformer" in index
 
 
+def get_logging_level(obj):
+    if obj == "basic" or obj == "0" or obj == 0:
+        return 0
+    elif obj == "info" or obj == "1" or obj == 1:
+        return 1
+    else:
+        return 2
+
+
 class CommonHost:
     def __init__(self):
         self.local_rank = -1
@@ -300,7 +305,7 @@ class CommonHost:
     def log(self, level, text, rank_0_only=True):
         if rank_0_only is True and self.local_rank > 0:
             return
-        if self.log_level >= level:
+        elif level <= self.log_level:
             text = str(text)
             self.logger.info(text)
         return
@@ -345,6 +350,14 @@ class CommonHost:
         time.sleep(5)
         return
 
+    def get_sleeping(self, identifier):
+        lock_file_name = f"{self.backend_name}_rank{self.local_rank}_{identifier}"
+        return check_lock_file(lock_file_name)
+
+    def set_sleeping(self, identifier):
+        lock_file_name = f"{self.backend_name}_rank{self.local_rank}_{identifier}"
+        return write_lock_file(lock_file_name)
+
     def print_mem_usage(self):
         mem_usage_string = "🖥️ Memory usage:"
         for k, v in self.pipe.components.items():
@@ -381,8 +394,6 @@ class CommonHost:
         return
 
     def setup_pipeline(self, data, backend_name=None):
-        self.print_params(data)
-
         # models
         data["checkpoint"] = data.setdefault("checkpoint")
         data["vae_fp16"] = data.setdefault("vae_fp16")
@@ -411,12 +422,9 @@ class CommonHost:
         # debug, misc
         data["logging_level"] = data.setdefault("logging_level")
         if data["logging_level"] is not None:
-            if data["logging_level"] in ["basic", 0, "0"]:
-                self.log_level = 0
-            elif data["logging_level"] in ["info", 1, "1"]:
-                self.log_level = 1
-            else:
-                self.log_level = 2
+            self.log_level = get_logging_level(data["logging_level"])
+
+        self.print_params(data)
 
         # checks
         is_applied_config = True
@@ -429,7 +437,7 @@ class CommonHost:
             return "", 200
         else:
             try:
-                self.log(0, "⏳ Initializing pipeline", rank_0_only=False)
+                self.log(1, "⏳ Initializing pipeline", rank_0_only=False)
 
                 # reset current
                 self.close_pipeline()
@@ -444,7 +452,7 @@ class CommonHost:
                     pipeline_class_name = data["checkpoint"]["class_override"]
                 else:
                     pipeline_class_name = self.pipeline_name
-                self.log(0, f"ℹ️ Loading pipeline {pipeline_class_name}")
+                self.log(1, f"ℹ️ Loading pipeline {pipeline_class_name}")
                 pipeline_class = getattr(diffusers, pipeline_class_name)
                 self.is_image_model = not any(
                     name.lower() in pipeline_class_name.lower() for name in KNOWN_VIDEO_PIPELINE_NAMES_PARTIAL
@@ -545,11 +553,11 @@ class CommonHost:
                 if data["attn_backend"] is not None and data["attn_backend"].get("backend") is not None:
                     target = self.pipe.transformer if self.is_transformer_model_type is True else self.pipe.unet
                     target.set_attention_backend(data["attn_backend"]["backend"])
-                    self.log(0, f"ℹ️ Set attention backend to {data['attn_backend']['backend']}")
-                self.log(0, "✅ Pipeline initialized", rank_0_only=False)
+                    self.log(1, f"ℹ️ Set attention backend to {data['attn_backend']['backend']}")
+                self.log(1, "✅ Pipeline initialized", rank_0_only=False)
                 # for debugging
                 if self.local_rank == 0:
-                    # self.log(0, "\n\n\n" + str(self.pipe.transformer) + "\n\n\n")
+                    # self.log(1, "\n\n\n" + str(self.pipe.transformer) + "\n\n\n")
                     # raise ValueError
                     pass
                 clean()
@@ -559,7 +567,7 @@ class CommonHost:
                 if has_ipadapter is True:
                     if hasattr(self.pipe, "load_ip_adapter"):
                         ipadapter_folder = data["models"]["ipadapter"]["ipadapter_path"]
-                        self.log(0, f"ℹ️ Loading IPAdapter {ipadapter_folder}")
+                        self.log(1, f"ℹ️ Loading IPAdapter {ipadapter_folder}")
                         split = ipadapter_folder.split("/")
                         weight_name = split[-1]
                         subfolder = split[-2]
@@ -597,78 +605,8 @@ class CommonHost:
                 target = self.pipe.transformer if self.is_transformer_model_type else self.pipe.unet
                 target.hf_device_map = None
                 self.pipe.reset_device_map()
-                if data["group_offload"] is None:
-                    pass
-                else:
-                    transformer_offload_config = data["group_offload"].get("transformer")
-                    encoder_offload_config = data["group_offload"].get("encoder")
-                    vae_offload_config = data["group_offload"].get("vae")
-                    misc_offload_config = data["group_offload"].get("misc")
-                    onload_device = "cuda"
-                    kwargs = {
-                        "onload_device": torch.device(onload_device),
-                        "non_blocking": True,
-                    }
-
-                    if transformer_offload_config is not None:
-                        kwargs["offload_device"] = transformer_offload_config["offload_device"]
-                        kwargs["offload_type"] = transformer_offload_config["offload_type"]
-                        if kwargs["offload_type"] == "block_level":
-                            kwargs["num_blocks_per_group"] = transformer_offload_config.get("num_blocks_per_group")
-                        if transformer_offload_config.get("use_stream") is True:
-                            kwargs["use_stream"] = True
-
-                        for name in TRANSFORMER_MODULE_NAMES:
-                            if hasattr(self.pipe, name):
-                                module = getattr(self.pipe, name)
-                                if module is not None:
-                                    module.enable_group_offload(**kwargs)
-                                    self.offloaded_modules.append(name)
-
-                    if encoder_offload_config is not None:
-                        kwargs["offload_device"] = encoder_offload_config["offload_device"]
-                        kwargs["offload_type"] = encoder_offload_config["offload_type"]
-                        if kwargs["offload_type"] == "block_level":
-                            kwargs["num_blocks_per_group"] = encoder_offload_config.get("num_blocks_per_group")
-                        if encoder_offload_config.get("use_stream") is True:
-                            kwargs["use_stream"] = True
-                        for name in ENCODER_MODULE_NAMES:
-                            if hasattr(self.pipe, name):
-                                module = getattr(self.pipe, name)
-                                if module is not None:
-                                    apply_group_offloading(module, **kwargs)
-                                    self.offloaded_modules.append(name)
-
-                    if vae_offload_config is not None:
-                        kwargs["offload_device"] = vae_offload_config["offload_device"]
-                        kwargs["offload_type"] = vae_offload_config["offload_type"]
-                        if kwargs["offload_type"] == "block_level":
-                            kwargs["num_blocks_per_group"] = vae_offload_config.get("num_blocks_per_group")
-                        if vae_offload_config.get("use_stream") is True:
-                            kwargs["use_stream"] = True
-                        for name in VAE_MODULE_NAMES:
-                            if hasattr(self.pipe, name):
-                                module = getattr(self.pipe, name)
-                                if module is not None:
-                                    module.enable_group_offload(**kwargs)
-                                    self.offloaded_modules.append(name)
-
-                    if misc_offload_config is not None:
-                        kwargs["offload_device"] = misc_offload_config["offload_device"]
-                        kwargs["offload_type"] = misc_offload_config["offload_type"]
-                        if kwargs["offload_type"] == "block_level":
-                            kwargs["num_blocks_per_group"] = misc_offload_config.get("num_blocks_per_group")
-                        if misc_offload_config.get("use_stream") is True:
-                            kwargs["use_stream"] = True
-                        for name in MISC_MODULE_NAMES:
-                            if hasattr(self.pipe, name):
-                                module = getattr(self.pipe, name)
-                                if module is not None:
-                                    try:
-                                        module.enable_group_offload(**kwargs)
-                                        self.offloaded_modules.append(name)
-                                    except Exception:
-                                        pass
+                if data["group_offload"] is not None:
+                    self._apply_group_offload(data["group_offload"])
                 clean()
                 self.progress = 70
 
@@ -701,7 +639,7 @@ class CommonHost:
                                 local_files_only=True,
                                 low_cpu_mem_usage=True,
                             )
-                            self.log(0, f"ℹ️ Added LoRA (scale={v}): {k}")
+                            self.log(1, f"ℹ️ Added LoRA (scale={v}): {k}")
                         else:
                             # NOTE: this wont load a comfyui lokr - it still has to be for diffusers
                             weights = _convert_non_diffusers_lokr_to_diffusers(weights)
@@ -709,7 +647,7 @@ class CommonHost:
                             lycoris_net.merge_to()
                             lokr_names.append(a)
                             keys_to_delete.append(k)
-                            self.log(0, f"ℹ️ Added LoKr (scale={v}): {k}")
+                            self.log(1, f"ℹ️ Added LoKr (scale={v}): {k}")
 
                     for k in keys_to_delete:
                         del data["lora"][k]
@@ -720,7 +658,7 @@ class CommonHost:
                         loaded_adapters_string = ""
                         for la in loaded_adapters:
                             loaded_adapters_string += "\n        " + la
-                        self.log(0, f"📟 Total loaded LoRAs: {len(loaded_adapters)}")
+                        self.log(1, f"📟 Total loaded LoRAs: {len(loaded_adapters)}")
                         self.log(1, f"📚 LoRa adapters: {loaded_adapters_string}")
                         if len(names) > 0:
                             self.adapter_names = names
@@ -730,7 +668,7 @@ class CommonHost:
                         loaded_adapters_string = ""
                         for la in lokr_names:
                             loaded_adapters_string += "\n        " + la
-                        self.log(0, f"📟 Total loaded LoKrs: {len(lokr_names)}")
+                        self.log(1, f"📟 Total loaded LoKrs: {len(lokr_names)}")
                         self.log(1, f"📚 LoKr adapters: {loaded_adapters_string}")
                 clean()
                 self.progress = 80
@@ -738,7 +676,7 @@ class CommonHost:
                 # compiles & optimizations
                 if self.is_transformer_model_type is False and data["sd_fuse_qkv_projections"]:
                     self.pipe.fuse_qkv_projections()
-                    self.log(0, "ℹ️ Fusing qkv projections")
+                    self.log(1, "ℹ️ Fusing qkv projections")
 
                 if data["compile"] is not None:
                     compile_transformer = data["compile"].get("compile_transformer")
@@ -786,7 +724,7 @@ class CommonHost:
                 self.progress = 90
 
                 # complete
-                self.log(0, "✅ Model initialization completed", rank_0_only=False)
+                self.log(0, "✅ Initialization completed", rank_0_only=False)
                 self.print_mem_usage()
                 self.applied = data
                 clean()
@@ -796,6 +734,45 @@ class CommonHost:
             except Exception:
                 self.log(0, traceback.format_exc(), rank_0_only=False)
                 return "", 500
+
+    def _apply_group_offload(self, group_offload_config):
+        """Apply group offloading to transformer, encoder, vae, and misc modules."""
+        onload_device = "cuda"
+        offload_configs = [
+            ("transformer", TRANSFORMER_MODULE_NAMES, "enable_group_offload"),
+            ("encoder", ENCODER_MODULE_NAMES, "apply_group_offloading"),
+            ("vae", VAE_MODULE_NAMES, "enable_group_offload"),
+            ("misc", MISC_MODULE_NAMES, "enable_group_offload"),
+        ]
+
+        for config_key, module_names, method_name in offload_configs:
+            config = group_offload_config.get(config_key)
+            if config is None:
+                continue
+
+            kwargs = {
+                "offload_device": config["offload_device"],
+                "offload_type": config["offload_type"],
+                "onload_device": torch.device(onload_device),
+                "non_blocking": True,
+            }
+            if kwargs["offload_type"] == "block_level":
+                kwargs["num_blocks_per_group"] = config.get("num_blocks_per_group")
+            if config.get("use_stream") is True:
+                kwargs["use_stream"] = True
+
+            for name in module_names:
+                if hasattr(self.pipe, name):
+                    module = getattr(self.pipe, name)
+                    if module is not None:
+                        try:
+                            if method_name == "apply_group_offloading":
+                                apply_group_offloading(module, **kwargs)
+                            else:
+                                module.enable_group_offload(**kwargs)
+                            self.offloaded_modules.append(name)
+                        except Exception:
+                            pass
 
     def load_model(self, model_dict, is_vae=False, subfolder=None, model_args=None):
         is_checkpoint = True
@@ -862,10 +839,10 @@ class CommonHost:
                 else:
                     arch = config_json.get("_class_name")
                 model_class = getattr(diffusers, arch)
-                self.log(0, f"ℹ️ Using {arch} to load this model, with args: {formatted}")
+                self.log(1, f"ℹ️ Using {arch} to load this model, with args: {formatted}")
             except Exception:
                 model_class = AutoModelD
-                self.log(0, f"ℹ️ Using AutoModel (Diffusers) to load this model, with args: {formatted}")
+                self.log(1, f"ℹ️ Using AutoModel (Diffusers) to load this model, with args: {formatted}")
 
         if is_checkpoint:
             return model_class.from_pretrained(model_path, **kwargs)
@@ -943,10 +920,10 @@ class CommonHost:
                 else:
                     arch = config_json.get("_class_name")
                 model_class = getattr(transformers, arch)
-                self.log(0, f"ℹ️ Using {arch} to load this model, with args: {formatted}")
+                self.log(1, f"ℹ️ Using {arch} to load this model, with args: {formatted}")
             except Exception:
                 model_class = AutoModelT
-                self.log(0, f"ℹ️ Using AutoModel (Transformers) to load this model, with config {formatted}")
+                self.log(1, f"ℹ️ Using AutoModel (Transformers) to load this model, with config {formatted}")
             return model_class.from_pretrained(model_path, **kwargs)
 
     def fuse_pipeline_loras(self):
@@ -974,7 +951,7 @@ class CommonHost:
         else:
             self.log(0, "❌ Unknown compile target - not compiling")
             return
-        self.log(0, f"⚙️ {target} will be compiled")
+        self.log(1, f"⚙️ {target} will be compiled")
         return
 
     def prepare_inputs(self, data):
@@ -1129,14 +1106,14 @@ class CommonHost:
             custom_timesteps = data["scheduler"].pop("timesteps", None)
             custom_sigmas = data["scheduler"].pop("sigmas", None)
             self.set_scheduler(data["scheduler"])
-            self.log(0, f"ℹ️ Set scheduler to {str(type(self.pipe.scheduler).__name__)}")
+            self.log(1, f"ℹ️ Set scheduler to {str(type(self.pipe.scheduler).__name__)}")
             if custom_timesteps is not None and custom_sigmas is not None:
                 self.log(0, "⚠️ Both timesteps and sigmas were provided! Only one is allowed - using timesteps.")
                 custom_sigmas = None
         elif self.pipe.scheduler != self.default_scheduler:
             self.pipe.scheduler = None
             self.pipe.scheduler = copy.deepcopy(self.default_scheduler)
-            self.log(0, f"ℹ️ Reverted scheduler to {str(type(self.pipe.scheduler).__name__)}")
+            self.log(1, f"ℹ️ Reverted scheduler to {str(type(self.pipe.scheduler).__name__)}")
 
         if data.get("start_step") is not None and data["start_step"] > 0:
             if self.pipeline_name not in START_STEP_WORKAROUND_PIPELINES:
@@ -1162,7 +1139,7 @@ class CommonHost:
                 return timesteps, num_inference_steps
 
             override_function(self.pipe.__class__, "retrieve_timesteps", new_retrieve_timesteps)
-            self.log(1, "ℹ️ Patched flowmatch scheduler")
+            self.log(2, "ℹ️ Patched flowmatch scheduler")
 
         # process input latents
         if data.get("latents") is not None:
@@ -1188,7 +1165,7 @@ class CommonHost:
             # start_step workaround
             if data.get("latents") is not None and self.pipeline_name in START_STEP_WORKAROUND_PIPELINES:
                 if the_index == data.get("start_step", 0):
-                    self.log(0, f"ℹ️ Injecting latent at step {str(the_index)}", rank_0_only=False)
+                    self.log(1, f"ℹ️ Injecting latent at step {str(the_index)}", rank_0_only=False)
                     callback_kwargs["latents"] = data["latents"]
                 elif the_index < data.get("start_step", 0):
                     callback_kwargs["latents"] = torch.zeros_like(data["latents"])
@@ -1287,14 +1264,6 @@ class CommonHost:
             except Exception:
                 return 1
 
-        # TODO: move whatever isnt offloaded
-        if len(self.offloaded_modules) > 0:
-            return "❌ Group offloading active - cannot offload", 500
-
-        # TODO: move whatever isnt mapped
-        if len(self.device_map_modules) > 0:
-            return "❌ Device map active - cannot offload", 500
-
         if self.pipeline_name in ["QwenImage21Pipeline"]:
             return "❌ Pipeline does not need to be moved", 200
 
@@ -1324,18 +1293,27 @@ class CommonHost:
         moved = []
         not_moved = []
         alr_moved = []
+        cannot_move_offloaded = []
+        cannot_move_mapped = []
         for k, v in self.pipe.components.items():
             if k == "vae" and ignore_vae is True:
                 continue
             elif v is not None:
-                has_moved = __move_pipe_module(k, device)
-                match has_moved:
-                    case 0:
-                        moved.append(k)
-                    case 1:
-                        not_moved.append(k)
-                    case -1:
-                        alr_moved.append(k)
+                if k in self.offloaded_modules:
+                    cannot_move_offloaded.append(k)
+                    continue
+                elif k in self.device_map_modules:
+                    cannot_move_mapped.append(k)
+                    continue
+                else:
+                    has_moved = __move_pipe_module(k, device)
+                    match has_moved:
+                        case 0:
+                            moved.append(k)
+                        case 1:
+                            not_moved.append(k)
+                        case -1:
+                            alr_moved.append(k)
         self.pipe = self.pipe.to(torch.device(device))
 
         if flag_vae_sliced:
@@ -1350,9 +1328,11 @@ class CommonHost:
         if ":" in device:
             device = device.split(":")[0]
         msg = f"""➡️ Moved pipeline components:
-            Moved to {device}: {moved!s}
-            Not moved to {device}: {not_moved!s}
-            Already on {device}: {alr_moved!s}"""
+        Moved to {device}: {moved!s}
+        Not moved to {device}: {not_moved!s}
+        Already on {device}: {alr_moved!s}
+        Ignored (group offloaded): {cannot_move_offloaded!s}
+        Ignored (device mapped): {cannot_move_mapped!s}"""
         self.log(2, msg)
         return msg, 200
 

@@ -21,6 +21,7 @@ app = Flask(__name__)
 base = None
 backend_config = None
 enable_cache_dit_runonce = False
+identifier = None
 
 
 def initialize_environment():
@@ -35,7 +36,6 @@ def initialize_environment():
     base.local_rank = 0
     base.set_logger()
     base.initialized = True
-    return
 
 
 def run_host():
@@ -47,14 +47,16 @@ def run_host():
     args = parser.parse_args()
 
     torch._logging.set_logs(all=logging.CRITICAL)
-    base.log(1, "ℹ️ Starting Flask host", rank_0_only=False)
+    _single_host(args)
+
+
+def _single_host(args):
+    base.log(0, "ℹ️ Starting Flask host", rank_0_only=False)
     app.run(host="localhost", port=args.port, debug=False, use_reloader=False)
-    return
 
 
 @app.route("/<path>", methods=["GET", "POST"])
 def handle_path(path):
-    global base
     match path:
         # status
         case "initialize":
@@ -66,30 +68,23 @@ def handle_path(path):
 
         # generation
         case "apply":
-            return apply_pipeline_parallel(request.json)
+            return apply_pipeline(request.json)
         case "generate":
-            return generate_image_parallel(request.json)
+            return generate_image(request.json)
         case "offload":
-            return offload_modules_parallel()
+            return offload_modules()
         case "sleep":
             return "Operation not supported by this host", 500
+        case "wake":
+            return "Operation not supported by this host", 500
         case "close":
-            base.log(0, "🛑 Received exit signal - shutting down", rank_0_only=False)
-            base.close_pipeline()
-            base = None
-            os.kill(os.getpid(), signal.SIGTERM)
-            # raise HostShutdown
+            close_host()
             return "", 200
         case _:
             return "", 404
 
 
-def offload_modules_parallel():
-    result = base.move_pipe_components_to_device("cpu")
-    return result
-
-
-def apply_pipeline_parallel(data):
+def apply_pipeline(data):
     global backend_config, enable_cache_dit_runonce
     # Params:
     # deep_cache
@@ -107,12 +102,12 @@ def apply_pipeline_parallel(data):
         return result
 
 
-def generate_image_parallel(data):
+def generate_image(data):
     global enable_cache_dit_runonce
     data = base.prepare_inputs(data)
 
+    base.move_pipe_components_to_device("cuda")
     with torch.inference_mode():
-        base.move_pipe_components_to_device("cuda")
         torch.cuda.reset_peak_memory_stats()
 
         # inference kwargs
@@ -134,15 +129,15 @@ def generate_image_parallel(data):
             dc_config = get_deepcache_config(deepcache_config)
             helper.set_params(**dc_config)
             helper.enable()
-            base.log(0, "ℹ️ DeepCache enabled", rank_0_only=False)
+            base.log(1, "ℹ️ DeepCache enabled", rank_0_only=False)
         if enable_cache_dit:
             cd_config = get_cache_dit_config(cache_dit_config)
             if not enable_cache_dit_runonce:
                 cache_dit.enable_cache(base.pipe, num_inference_steps=kwargs["num_inference_steps"], verbose=False, **cd_config)
                 enable_cache_dit_runonce = True
-                base.log(0, "ℹ️ CacheDiT enabled", rank_0_only=False)
+                base.log(1, "ℹ️ CacheDiT enabled", rank_0_only=False)
             else:
-                base.log(0, "ℹ️ Using CacheDiT", rank_0_only=False)
+                base.log(1, "ℹ️ Using CacheDiT", rank_0_only=False)
             cache_dit.refresh_context(
                 base.pipe.transformer, num_inference_steps=kwargs["num_inference_steps"], verbose=False, **cd_config
             )
@@ -150,10 +145,10 @@ def generate_image_parallel(data):
         start_time = time.perf_counter()
         output = base.pipe(**kwargs)
         end_time = time.perf_counter()
-        base.log(0, f"⏱️ Processing time: {end_time - start_time:0.3f}")
+        base.log(1, f"⏱️ Processing time: {end_time - start_time:0.3f}")
         if enable_deepcache:
             helper.disable()
-            base.log(0, "ℹ️ DeepCache disabled", rank_0_only=False)
+            base.log(1, "ℹ️ DeepCache disabled", rank_0_only=False)
 
         # clean up
         clean()
@@ -190,6 +185,21 @@ def generate_image_parallel(data):
                 "output": None,
                 "is_image": False,
             }
+
+
+def offload_modules():
+    result = base.move_pipe_components_to_device("cpu")
+    return result
+
+
+def close_host():
+    global backend_config, base
+    base.log(1, "🛑 Received exit signal - shutting down", rank_0_only=False)
+    backend_config = None
+    base.close_pipeline()
+    base = None
+    os.kill(os.getpid(), signal.SIGTERM)
+    return
 
 
 if __name__ == "__main__":

@@ -2,11 +2,18 @@ import base64
 import gc
 import inspect
 import json
+import os
 import pickle
+import PIL
+import random
+import string
 import torch
-
-
+from pathlib import Path
 from torchvision.transforms import ToPILImage, ToTensor
+
+
+def _to_json(obj):
+    return {type(obj).__name__: vars(obj)}
 
 
 def clean_override_function(klass, target_func_name):
@@ -84,8 +91,9 @@ def get_dtype(t):
 
 def clean():
     gc.collect()
-    torch.cuda.synchronize()
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
     return
 
 
@@ -173,11 +181,7 @@ def convert_tensor_to_b64(tensor):
 
 def format_json(str_or_dict_in, indent=4, indent_all=False, max_length=128, max_dict_items=16):
     if isinstance(str_or_dict_in, dict):
-
-        def to_json(obj):
-            return {type(obj).__name__: vars(obj)}
-
-        str_or_dict_in = json.dumps(str_or_dict_in, default=to_json)
+        str_or_dict_in = json.dumps(str_or_dict_in, default=_to_json)
     d = json.loads(str_or_dict_in)
 
     def check_and_rewrite(d4, max_len, max_dict_items):
@@ -187,7 +191,7 @@ def format_json(str_or_dict_in, indent=4, indent_all=False, max_length=128, max_
                 if len(v.keys()) > max_dict_items:
                     out[k] = "<truncated dict>"
                 else:
-                    out[k] = check_and_rewrite(v, max_len - 8)
+                    out[k] = check_and_rewrite(v, max_len - 8, max_dict_items)
             else:
                 sv = str(v)
                 if v is None or len(sv) == 0 or v == "null":
@@ -215,8 +219,10 @@ def format_dict(dict_in, indent=4, indent_all=False, max_length=128, max_dict_it
     leading = " " * indent
     formatted = ""
     for k, v in dict_in.items():
+        if v is None:
+            continue
         sv = str(v)
-        if v is None or len(sv) == 0:
+        if len(sv) == 0:
             continue
         elif torch.is_tensor(v):
             formatted += f"\n{leading}{k}: <truncated tensor>"
@@ -232,14 +238,18 @@ def format_dict(dict_in, indent=4, indent_all=False, max_length=128, max_dict_it
                     )
                     formatted += f"\n{leading}{k}: {sv}"
                 except Exception:
-                    # formatted += f"\n{leading}{k}: <truncated dict>"
-                    formatted += f"\n{leading}{k}: {sv}"
+                    formatted += f"\n{leading}{k}: <truncated dict>"
+                    # formatted += f"\n{leading}{k}: {sv}"
             else:
                 if len(sv) < max_length:
                     formatted += f"\n{leading}{k}: {sv}"
                 else:
                     suffix = ""
-                    if isinstance(v, str):
+                    if isinstance(v, PIL.Image.Image):
+                        suffix = "image>"
+                    elif torch.is_tensor(v):
+                        suffix = "tensor>"
+                    elif isinstance(v, str):
                         suffix = "string>"
                     else:
                         suffix = "unknown>"
@@ -250,3 +260,36 @@ def format_dict(dict_in, indent=4, indent_all=False, max_length=128, max_dict_it
 def json_path_to_dict(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def generate_random(length):
+    chars = string.ascii_lowercase + string.digits
+    return "".join(random.choices(chars, k=length))
+
+
+def write_lock_file(name):
+    try:
+        with Path(f"/tmp/{name}.lock").open("x"):
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def delete_lock_identifier(identifier):
+    for name in os.listdir("/tmp"):
+        if identifier in name and name.endswith(f"_{identifier}.lock"):
+            os.remove(os.path.join("/tmp", name))
+    return
+
+
+def delete_lock_file(name):
+    try:
+        os.remove(f"/tmp/{name}.lock")
+        return True
+    except Exception:
+        return False
+
+
+def check_lock_file(name):
+    return Path(f"/tmp/{name}.lock").exists()
