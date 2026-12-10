@@ -90,10 +90,7 @@ def get_quant_mapping(target, quantize_to, as_dict=False):
     match backend:
         case "bitsandbytes":
             c = {}
-            load_in_4bit, load_in_8bit = (
-                quantize_config.get("load_in_4bit"),
-                quantize_config.get("load_in_8bit"),
-            )
+            load_in_4bit, load_in_8bit = quantize_config.get("load_in_4bit"), quantize_config.get("load_in_8bit")
             assert not (load_in_8bit is True and load_in_4bit is True), (
                 "Select either 4-bit or 8-bit quantization, but not both"
             )
@@ -248,8 +245,10 @@ def get_logging_level(obj):
         return 0
     elif obj == "info" or obj == "1" or obj == 1:
         return 1
-    elif obj == "debug" or obj == "2" or obj == 2:
+    elif obj == "all" or obj == "debug" or obj == "2" or obj == 2:
         return 2
+    elif obj is None:
+        return 0
     else:
         raise NotImplementedError
 
@@ -457,30 +456,91 @@ class CommonHost:
 
                 # torch tweaks
                 if data["torch"] is not None:
-                    cache_size_limit = data["torch"].get("torch_cache_limit")
-                    accumulated_cache_size_limit = data["torch"].get("torch_accumlated_cache_limit")
-                    capture_scalar_outputs = data["torch"].get("torch_capture_scalar")
+                    cache_size_limit = data["torch"].get("cache_limit")
                     if cache_size_limit is not None:
                         torch._dynamo.config.cache_size_limit = cache_size_limit
+
+                    accumulated_cache_size_limit = data["torch"].get("accumlated_cache_limit")
                     if accumulated_cache_size_limit is not None:
                         torch._dynamo.config.accumulated_cache_size_limit = accumulated_cache_size_limit
+
+                    capture_scalar_outputs = data["torch"].get("capture_scalar")
                     if capture_scalar_outputs is not None:
                         torch._dynamo.config.capture_scalar_outputs = capture_scalar_outputs
-                """
-                # TODO: these should be up to the user
-                torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=True, enable_mem_efficient=True, enable_cudnn=True)
-                torch._inductor.config.conv_1x1_as_mm = True
-                torch._inductor.config.coordinate_descent_tuning = True
-                torch._inductor.config.epilogue_fusion = False
-                torch._inductor.config.coordinate_descent_check_all_directions = True
-                torch._inductor.config.force_fuse_int_mm_with_mul = True
-                torch._inductor.config.use_mixed_mm = True
-                if self.pipeline_name not in NON_DETERMINISTIC_PIPELINES:
-                    torch.use_deterministic_algorithms(True, warn_only=True)
-                    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
-                    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-                    torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(False)
-                """
+
+                    sdp_kernel_settings = {}
+                    sdp_kernel_enable_flash = data["torch"].get("sdp_kernel_enable_flash")
+                    if sdp_kernel_enable_flash is not None:
+                        sdp_kernel_settings["enable_flash"] = sdp_kernel_enable_flash
+                    sdp_kernel_enable_math = data["torch"].get("sdp_kernel_enable_math")
+                    if sdp_kernel_enable_math is not None:
+                        sdp_kernel_settings["enable_math"] = sdp_kernel_enable_math
+                    sdp_kernel_enable_mem_efficient = data["torch"].get("sdp_kernel_enable_mem_efficient")
+                    if sdp_kernel_enable_mem_efficient is not None:
+                        sdp_kernel_settings["enable_mem_efficient"] = sdp_kernel_enable_mem_efficient
+                    sdp_kernel_enable_cudnn = data["torch"].get("sdp_kernel_enable_cudnn")
+                    if sdp_kernel_enable_cudnn is not None:
+                        sdp_kernel_settings["enable_cudnn"] = sdp_kernel_enable_cudnn
+                    if len(sdp_kernel_settings) > 0:
+                        torch.backends.cuda.sdp_kernel(**sdp_kernel_settings)
+
+                    conv_1x1_as_mm = data["torch"].get("conv_1x1_as_mm")
+                    if conv_1x1_as_mm is not None:
+                        torch._inductor.config.conv_1x1_as_mm = conv_1x1_as_mm
+
+                    coordinate_descent_tuning = data["torch"].get("coordinate_descent_tuning")
+                    if coordinate_descent_tuning is not None:
+                        torch._inductor.config.coordinate_descent_tuning = coordinate_descent_tuning
+
+                    epilogue_fusion = data["torch"].get("epilogue_fusion")
+                    if epilogue_fusion is not None:
+                        torch._inductor.config.epilogue_fusion = epilogue_fusion
+
+                    coordinate_descent_check_all_directions = data["torch"].get("coordinate_descent_check_all_directions")
+                    if coordinate_descent_check_all_directions is not None:
+                        torch._inductor.config.coordinate_descent_check_all_directions = coordinate_descent_check_all_directions
+
+                    force_fuse_int_mm_with_mul = data["torch"].get("force_fuse_int_mm_with_mul")
+                    if force_fuse_int_mm_with_mul is not None:
+                        torch._inductor.config.force_fuse_int_mm_with_mul = force_fuse_int_mm_with_mul
+
+                    use_mixed_mm = data["torch"].get("use_mixed_mm")
+                    if use_mixed_mm is not None:
+                        torch._inductor.config.use_mixed_mm = use_mixed_mm
+
+                    cudnn_benchmark = data["torch"].get("cudnn_benchmark")
+                    if cudnn_benchmark is not None:
+                        torch.backends.cudnn.benchmark = cudnn_benchmark
+
+                    float32_matmul_precision = data["torch"].get("float32_matmul_precision")
+                    if float32_matmul_precision is not None:
+                        torch.set_float32_matmul_precision(float32_matmul_precision)
+
+                    # NOTE: the following may be problematic:
+
+                    # default True
+                    use_deterministic_algorithms = data["torch"].get("use_deterministic_algorithms")
+                    if use_deterministic_algorithms is not None:
+                        torch.use_deterministic_algorithms(use_deterministic_algorithms, warn_only=True)
+
+                    # default False
+                    allow_fp16_reduced_precision_reduction = data["torch"].get("allow_fp16_reduced_precision_reduction")
+                    if allow_fp16_reduced_precision_reduction is not None:
+                        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
+                            allow_fp16_reduced_precision_reduction
+                        )
+
+                    # default False
+                    allow_bf16_reduced_precision_reduction = data["torch"].get("allow_bf16_reduced_precision_reduction")
+                    if allow_bf16_reduced_precision_reduction is not None:
+                        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
+                            allow_bf16_reduced_precision_reduction
+                        )
+
+                    # default False
+                    allow_fp16_bf16_reduction_math_sdp = data["torch"].get("allow_fp16_bf16_reduction_math_sdp")
+                    if allow_fp16_bf16_reduction_math_sdp is not None:
+                        torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(allow_fp16_bf16_reduction_math_sdp)
 
                 # update globals
                 self.vae_dtype = torch.float16 if data["vae_fp16"] is True else None

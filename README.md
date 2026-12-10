@@ -17,15 +17,18 @@ Python Flask hosts for multi-GPU Diffusers inferencing solutions.
 
 
 ## Hosts:
-| Host Name | Description                                                                       |
-|    ---    |     ---                                                                           |
-| AsyncDiff | Accelerates inference by caching individual model components across GPUs.         |
-| Balanced  | Splits pipeline components so that they fit into VRAM (device_map="balanced").    |
-|  Single   | Inference on a single GPU. Set the device via cuda_visible_devices.               |
+| Host Name |                                               Description                                                      |
+|    ---    |                                                   ---                                                          |
+| AsyncDiff | Accelerates inference by caching individual model components across GPUs.                                      |
+| Balanced  | Splits pipeline components so that they fit into VRAM (device_map="balanced").                                 |
+| DeepSpeed | Uses DeepSpeed to accelerate inference.                                                                        |
+|   FSDP    | Uses FSDP to shard models across ranks.                                                                        |
+| Parallel  | Uses context parallel or tensor parallel to fit context/models across ranks (requires existing model support). |
+|  Single   | Inference on a single GPU. Set the device via cuda_visible_devices.                                            |
 
 
 ## Additional Resources:
-- [AsyncDiff](https://github.com/czg1225/AsyncDiff)
+- [AsyncDiff](https://github.com/SlackinJack/AsyncDiff)
 
 
 ## AI Use Disclosures:
