@@ -54,9 +54,7 @@ from compel import Compel, ReturnedEmbeddingsType
 COMPEL_SUPPORTED_MODELS = ["sd1", "sd2", "sdxl"]
 
 
-GENERIC_HOST_ARGS = {
-    "port": int,
-}
+GENERIC_HOST_ARGS = {"port": int, "logging_level": str}
 
 
 GENERIC_HOST_ARGS_TOGGLES = []
@@ -250,8 +248,10 @@ def get_logging_level(obj):
         return 0
     elif obj == "info" or obj == "1" or obj == 1:
         return 1
-    else:
+    elif obj == "debug" or obj == "2" or obj == 2:
         return 2
+    else:
+        raise NotImplementedError
 
 
 class CommonHost:
@@ -287,7 +287,7 @@ class CommonHost:
     def get_progress_flask(self):
         return str(self.progress), 200
 
-    def set_logger(self):
+    def set_logger(self, logging_level):
         if self.logger is None:
             logger = logging.getLogger(name=str(self.local_rank))
             logger.setLevel(logging.INFO)
@@ -300,6 +300,7 @@ class CommonHost:
             logger.addHandler(handler)
             logger.propagate = False
             self.logger = logger
+            self.log_level = get_logging_level(logging_level)
         return
 
     def log(self, level, text, rank_0_only=True):
@@ -333,7 +334,7 @@ class CommonHost:
         self.pipeline_name = None
         self.backend_name = None
         # self.logger = None
-        self.log_level = 2
+        # self.log_level = 2
         self.default_scheduler = None
         self.adapter_names = None
         self.loras_are_fused = False
@@ -418,11 +419,6 @@ class CommonHost:
 
         # attention
         data["attn_backend"] = data.setdefault("attn_backend")
-
-        # debug, misc
-        data["logging_level"] = data.setdefault("logging_level")
-        if data["logging_level"] is not None:
-            self.log_level = get_logging_level(data["logging_level"])
 
         self.print_params(data)
 
@@ -786,7 +782,7 @@ class CommonHost:
             assert config_path is not None, "You must provide a config_path when loading from a single file"
 
         self.log(
-            0,
+            1,
             f"""ℹ️ Loading model: {model_path}
         with config: {str(config_path)}""",
         )
@@ -861,7 +857,7 @@ class CommonHost:
             assert config_path is not None, "You must provide a config_path when loading from a single file"
 
         self.log(
-            0,
+            1,
             f"""ℹ️ Loading model: {model_path}
         with config: {str(config_path)}""",
         )

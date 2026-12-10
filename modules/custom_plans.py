@@ -1,4 +1,3 @@
-# These are vibe-coded plans
 # These are here because Diffusers doesn't support plans for every transformer
 # Do not expect speed gains or memory reductions
 # These are just for experimentation and may be removed at any time
@@ -16,6 +15,8 @@ def get_custom_tp_plans(pipeline_name):
     return CUSTOM_TP_PLANS.get(pipeline_name)
 
 
+# NOTE: AI USE DISCLOSURE:
+# AI was used to generate this entire plan
 CUSTOM_TP_PLANS["Krea2Pipeline"] = {
     "text_fusion.layerwise_blocks.*.ff.gate": "colwise",
     "text_fusion.layerwise_blocks.*.ff.up": "colwise",
@@ -29,6 +30,8 @@ CUSTOM_TP_PLANS["Krea2Pipeline"] = {
 }
 
 
+# NOTE: AI USE DISCLOSURE:
+# AI was used to generate this entire plan
 CUSTOM_TP_PLANS["ZImagePipeline"] = {
     "noise_refiner.*.feed_forward.w1": "colwise",
     "noise_refiner.*.feed_forward.w3": "colwise",
@@ -42,8 +45,12 @@ CUSTOM_TP_PLANS["ZImagePipeline"] = {
 }
 
 
+# NOTE: AI USE DISCLOSURE:
+# AI was used to generate this entire plan
 CUSTOM_TP_PLANS["WanPipeline"] = {
     "blocks.*.ffn.net.0.proj": "colwise",
     "blocks.*.ffn.net.2": "rowwise",
 }
+
+
 CUSTOM_TP_PLANS["WanImageToVideoPipeline"] = CUSTOM_TP_PLANS["WanPipeline"]

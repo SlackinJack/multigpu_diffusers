@@ -33,8 +33,16 @@ identifier = None
 asyncdiff = None
 
 
-def initialize_distributed_environment():
+def run_host():
     global base
+
+    parser = argparse.ArgumentParser()
+    for k, v in GENERIC_HOST_ARGS.items():
+        parser.add_argument(f"--{k}", type=v, default=None)
+    for e in GENERIC_HOST_ARGS_TOGGLES:
+        parser.add_argument(f"--{e}", action="store_true")
+    args = parser.parse_args()
+
     logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
     logging.getLogger("flask").setLevel(logging.CRITICAL)
     logging.getLogger("werkzeug").disabled = True
@@ -47,19 +55,11 @@ def initialize_distributed_environment():
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl", device_id=local_rank, timeout=datetime.timedelta(days=1))
     base.local_rank = local_rank
-    base.set_logger()
+    base.set_logger(args.logging_level)
+    torch._logging.set_logs(all=logging.CRITICAL)
+
     base.initialized = True
 
-
-def run_host():
-    parser = argparse.ArgumentParser()
-    for k, v in GENERIC_HOST_ARGS.items():
-        parser.add_argument(f"--{k}", type=v, default=None)
-    for e in GENERIC_HOST_ARGS_TOGGLES:
-        parser.add_argument(f"--{e}", action="store_true")
-    args = parser.parse_args()
-
-    torch._logging.set_logs(all=logging.CRITICAL)
     if base.local_rank == 0:
         _rank_0_host(args)
     else:
@@ -325,5 +325,4 @@ def _close_host():
 
 
 if __name__ == "__main__":
-    initialize_distributed_environment()
     run_host()

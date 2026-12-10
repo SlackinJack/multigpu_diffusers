@@ -7,6 +7,7 @@ import time
 import torch
 from DeepCache import DeepCacheSDHelper
 from flask import Flask, request, cli
+import modules.host_common as Common
 from modules.host_common import (
     GENERIC_HOST_ARGS,
     GENERIC_HOST_ARGS_TOGGLES,
@@ -24,8 +25,16 @@ enable_cache_dit_runonce = False
 identifier = None
 
 
-def initialize_environment():
+def run_host():
     global base
+
+    parser = argparse.ArgumentParser()
+    for k, v in GENERIC_HOST_ARGS.items():
+        parser.add_argument(f"--{k}", type=v, default=None)
+    for e in GENERIC_HOST_ARGS_TOGGLES:
+        parser.add_argument(f"--{e}", action="store_true")
+    args = parser.parse_args()
+
     logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
     logging.getLogger("flask").setLevel(logging.CRITICAL)
     logging.getLogger("werkzeug").disabled = True
@@ -34,19 +43,11 @@ def initialize_environment():
 
     base = CommonHost()
     base.local_rank = 0
-    base.set_logger()
+    base.set_logger(args.logging_level)
+    torch._logging.set_logs(all=logging.CRITICAL)
+
     base.initialized = True
 
-
-def run_host():
-    parser = argparse.ArgumentParser()
-    for k, v in GENERIC_HOST_ARGS.items():
-        parser.add_argument(f"--{k}", type=v, default=None)
-    for e in GENERIC_HOST_ARGS_TOGGLES:
-        parser.add_argument(f"--{e}", action="store_true")
-    args = parser.parse_args()
-
-    torch._logging.set_logs(all=logging.CRITICAL)
     _single_host(args)
 
 
@@ -203,5 +204,4 @@ def close_host():
 
 
 if __name__ == "__main__":
-    initialize_environment()
     run_host()

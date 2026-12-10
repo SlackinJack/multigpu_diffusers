@@ -28,8 +28,8 @@ Python Flask hosts for multi-GPU Diffusers inferencing solutions.
 - [AsyncDiff](https://github.com/czg1225/AsyncDiff)
 
 
-## Known Issues:
-- Issues will be listed here.
+## AI Use Disclosures:
+- Sections of this project where AI was used, whether in part or in full, will be clearly marked.
 
 
 ## Test Environment:
