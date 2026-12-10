@@ -97,19 +97,6 @@ def clean():
     return
 
 
-"""
-def normalize_latent(x, max_val=3.0):
-    max_val = torch.tensor(max_val)
-    x = x.detach().clone()
-    for i in range(x.shape[0]):
-        x[[i], :] = torch.sqrt(max_val**2 - 1) * x[[i], :] / torch.sqrt(torch.add(x[[i], :] ** 2, max_val**2 - 1))
-        for chl in range(4):
-            if x[i, chl, :, :].std() > 1.0:
-                x[i, chl, :, :] /= x[i, chl, :, :].std()
-    return x
-"""
-
-
 def add_alpha_to_latent(latents):
     if latents.shape[1] == 3:
         alpha = torch.ones(
